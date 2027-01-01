@@ -63,6 +63,7 @@ final class WebViewStore: NSObject, ObservableObject {
     private var crashTimestamps: [Date] = []
     private var pendingCrashReload = false
     private var isForeground = true
+    private var lastResponseWasProxyAuth = false
     private var downloadDestinations: [ObjectIdentifier: URL] = [:]
 
     private static let logger = Logger(subsystem: "com.exedev.PiRoam", category: "WebViewStore")
@@ -344,7 +345,15 @@ extension WebViewStore: WKNavigationDelegate {
         decidePolicyFor navigationResponse: WKNavigationResponse
     ) async -> WKNavigationResponsePolicy {
         guard navigationResponse.isForMainFrame else { return .allow }
+        lastResponseWasProxyAuth = false
         if let http = navigationResponse.response as? HTTPURLResponse, http.statusCode >= 400 {
+            // Allow HTML 401 responses (e.g. SSO reverse proxies like exe.dev / Cloudflare Access)
+            // so the user can sign into their proxy inside the app.
+            let isHTML = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased().contains("text/html")
+            if http.statusCode == 401 && isHTML {
+                lastResponseWasProxyAuth = true
+                return .allow
+            }
             cancelTimeout()
             state = .failed("Server returned HTTP \(http.statusCode).")
             return .cancel
@@ -357,7 +366,7 @@ extension WebViewStore: WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         guard let url = webView.url, url.absoluteString != "about:blank" else { return }
-        if isSameOrigin(url) && !AppConfig.isSignInPath(url) {
+        if isSameOrigin(url) && !AppConfig.isSignInPath(url) && !lastResponseWasProxyAuth {
             bridge.handleDocumentCommit()
         }
     }
@@ -371,8 +380,11 @@ extension WebViewStore: WKNavigationDelegate {
             webView.load(URLRequest(url: nextSignIn))
             return
         }
-        // Sign-in link pages or external SSO proxy login pages do not speak `piHost` — uncover so the user can interact.
-        if (isSameOrigin(url) && AppConfig.isSignInPath(url)) || (!isSameOrigin(url) && url.scheme?.lowercased() == "https") {
+        // Sign-in link pages, HTML 401 proxy auth pages (e.g. exe.dev), or external SSO login pages
+        // do not speak `piHost` — uncover so the user can sign in.
+        if lastResponseWasProxyAuth
+            || (isSameOrigin(url) && AppConfig.isSignInPath(url))
+            || (!isSameOrigin(url) && url.scheme?.lowercased() == "https") {
             cancelTimeout()
             state = .signingIn
         }
