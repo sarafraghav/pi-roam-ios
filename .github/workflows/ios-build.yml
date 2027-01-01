@@ -37,7 +37,9 @@ jobs:
       - name: Validate Info.plist & install XcodeGen
         run: |
           plutil -lint PiRoam/Info.plist
-          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+          fi
 
       - name: Generate Xcode project
         run: |
@@ -69,6 +71,7 @@ jobs:
       - name: Build for iOS Simulator (strict concurrency check)
         run: |
           set -o pipefail
+          mkdir -p build
           SDK_VER="${{ steps.xcode.outputs.ios_sdk }}"
           # If the runner's SDK is older than 26.2, override deployment target for this CI compile check
           # while logging it clearly so we can still verify Swift compilation, strict concurrency, and Simulator launch.
