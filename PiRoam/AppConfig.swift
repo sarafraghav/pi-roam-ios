@@ -154,14 +154,18 @@ final class AppConfig: ObservableObject {
             "/_pi-roam/sign-in/link",
             "/_pi-roam/sign-in/owner/",
             "/_pi-roam/sign-in/owner",
+            "/_pi-roam/invite/",
+            "/_pi-roam/invite",
         ]
         guard allowedPaths.contains(path) else { return nil }
         return url
     }
 
-    /// Whether `url` is one of Pi Roam's sign-in link pages (which do not run the `piHost` handshake on error).
+    /// Whether `url` is one of Pi Roam's sign-in or invite link pages (which do not run the `piHost` handshake on error).
     static func isSignInPath(_ url: URL) -> Bool {
         let path = url.path
-        return path.hasPrefix("/_pi-roam/sign-in/link") || path.hasPrefix("/_pi-roam/sign-in/owner")
+        return path.hasPrefix("/_pi-roam/sign-in/link")
+            || path.hasPrefix("/_pi-roam/sign-in/owner")
+            || path.hasPrefix("/_pi-roam/invite")
     }
 }

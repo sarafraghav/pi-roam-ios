@@ -114,6 +114,16 @@ final class WebViewStore: NSObject, ObservableObject {
     }
 
     func startIfConfigured() {
+        #if DEBUG
+        if let debugInvite = UserDefaults.standard.string(forKey: "pi.debug.signInURL"),
+           !debugInvite.isEmpty,
+           config.serverURL != nil {
+            UserDefaults.standard.removeObject(forKey: "pi.debug.signInURL")
+            if openSignInLink(debugInvite) {
+                return
+            }
+        }
+        #endif
         guard let target = config.startURL else {
             state = .unconfigured
             return
@@ -387,6 +397,22 @@ extension WebViewStore: WKNavigationDelegate {
             || (!isSameOrigin(url) && url.scheme?.lowercased() == "https") {
             cancelTimeout()
             state = .signingIn
+            #if DEBUG
+            if UserDefaults.standard.bool(forKey: "pi.debug.autoRedeemInvite"),
+               isSameOrigin(url),
+               url.path.hasPrefix("/_pi-roam/invite") {
+                UserDefaults.standard.removeObject(forKey: "pi.debug.autoRedeemInvite")
+                let js = """
+                setTimeout(() => {
+                  const input = document.querySelector('input[type="text"], input:not([type])');
+                  if (input && !input.value) { input.value = 'CI Simulator'; input.dispatchEvent(new Event('input', { bubbles: true })); }
+                  const btn = document.querySelector('button[type="submit"], button');
+                  if (btn) btn.click();
+                }, 600);
+                """
+                webView.evaluateJavaScript(js, completionHandler: nil)
+            }
+            #endif
         }
     }
 

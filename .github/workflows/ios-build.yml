@@ -110,7 +110,7 @@ jobs:
           sleep 4
           xcrun simctl io "$UDID" screenshot build/screenshots/01-first-run-setup.png
 
-          # 2. Check server HTTP response from runner, then launch with server URL via iOS UserDefaults launch args
+          # 2. Check server HTTP response from runner, then launch signed-out against Pi Roam
           TEST_URL="${{ inputs.test_server_url || 'https://raghav-pi-roam.exe.xyz' }}"
           echo "=== Server HEAD check ==="
           curl -sS -I "$TEST_URL" | head -n 15 || true
@@ -118,12 +118,33 @@ jobs:
           xcrun simctl terminate "$UDID" "$BUNDLE_ID" || true
           xcrun simctl launch "$UDID" "$BUNDLE_ID" -pi.wrapper.serverURL "$TEST_URL" -pi.wrapper.lastRoute "/"
           sleep 12
-          xcrun simctl io "$UDID" screenshot build/screenshots/02-connected-or-signed-out.png
+          xcrun simctl io "$UDID" screenshot build/screenshots/02-signed-out-native.png
+
+          # 3. If a temporary CI_TEST_INVITE_URL secret is set, redeem it in Debug build and capture live Pi Roam Home + Chat!
+          if [ -n "${CI_TEST_INVITE_URL:-}" ]; then
+            xcrun simctl terminate "$UDID" "$BUNDLE_ID" || true
+            xcrun simctl launch "$UDID" "$BUNDLE_ID" \
+              -pi.wrapper.serverURL "$TEST_URL" \
+              -pi.debug.signInURL "$CI_TEST_INVITE_URL" \
+              -pi.debug.autoRedeemInvite YES
+            sleep 16
+            xcrun simctl io "$UDID" screenshot build/screenshots/03-pi-roam-signed-in-session.png
+
+            # Navigate to Pi Roam Home screen and capture
+            xcrun simctl terminate "$UDID" "$BUNDLE_ID" || true
+            xcrun simctl launch "$UDID" "$BUNDLE_ID" \
+              -pi.wrapper.serverURL "$TEST_URL" \
+              -pi.wrapper.lastRoute "/"
+            sleep 14
+            xcrun simctl io "$UDID" screenshot build/screenshots/04-pi-roam-home.png
+          fi
 
           echo "=== App logs ==="
           xcrun simctl spawn "$UDID" log show --last 2m --predicate 'subsystem == "com.exedev.PiRoam"' --style compact || true
 
           ls -lh build/screenshots/
+        env:
+          CI_TEST_INVITE_URL: ${{ secrets.CI_TEST_INVITE_URL }}
 
       - name: Upload build log & Simulator screenshots
         if: always()
