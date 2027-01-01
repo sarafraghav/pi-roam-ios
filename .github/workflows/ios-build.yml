@@ -110,12 +110,18 @@ jobs:
           sleep 4
           xcrun simctl io "$UDID" screenshot build/screenshots/01-first-run-setup.png
 
-          # 2. Launch with server URL via iOS UserDefaults launch argument so it connects live to Pi Roam
+          # 2. Check server HTTP response from runner, then launch with server URL via iOS UserDefaults launch args
           TEST_URL="${{ inputs.test_server_url || 'https://raghav-pi-roam.exe.xyz' }}"
+          echo "=== Server HEAD check ==="
+          curl -sS -I "$TEST_URL" | head -n 15 || true
+
           xcrun simctl terminate "$UDID" "$BUNDLE_ID" || true
           xcrun simctl launch "$UDID" "$BUNDLE_ID" -pi.wrapper.serverURL "$TEST_URL" -pi.wrapper.lastRoute "/"
-          sleep 10
+          sleep 12
           xcrun simctl io "$UDID" screenshot build/screenshots/02-connected-or-signed-out.png
+
+          echo "=== App logs ==="
+          xcrun simctl spawn "$UDID" log show --last 2m --predicate 'subsystem == "com.exedev.PiRoam"' --style compact || true
 
           ls -lh build/screenshots/
 

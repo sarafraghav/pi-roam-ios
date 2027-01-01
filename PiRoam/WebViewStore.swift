@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import OSLog
 import UIKit
 import WebKit
 
@@ -64,6 +65,7 @@ final class WebViewStore: NSObject, ObservableObject {
     private var isForeground = true
     private var downloadDestinations: [ObjectIdentifier: URL] = [:]
 
+    private static let logger = Logger(subsystem: "com.exedev.PiRoam", category: "WebViewStore")
     private static let loadTimeoutSeconds: UInt64 = 15
     private static let maxCrashReloads = 3
     private static let crashWindowSeconds: TimeInterval = 60
@@ -322,9 +324,17 @@ extension WebViewStore: WKNavigationDelegate {
             return .allow
         }
 
+        // Only open user-clicked external links in Safari; allow non-link redirects (e.g. SSO proxies like exe.dev / Cloudflare Access)
+        // to complete inside the WebView so the user can sign into their proxy and return to Pi Roam.
         let scheme = url.scheme?.lowercased()
-        if scheme == "https" || scheme == "http" || scheme == "mailto" || scheme == "tel" {
-            await UIApplication.shared.open(url)
+        if navigationAction.navigationType == .linkActivated {
+            if scheme == "https" || scheme == "http" || scheme == "mailto" || scheme == "tel" {
+                await UIApplication.shared.open(url)
+            }
+            return .cancel
+        }
+        if scheme == "https" {
+            return .allow
         }
         return .cancel
     }
@@ -354,14 +364,15 @@ extension WebViewStore: WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard let url = webView.url else { return }
+        Self.logger.info("didFinish: \(url.host ?? "none", privacy: .public)\(url.path, privacy: .public)")
         if url.absoluteString == "about:blank", let nextSignIn = pendingSignInURL {
             pendingSignInURL = nil
             armLoadTimeout()
             webView.load(URLRequest(url: nextSignIn))
             return
         }
-        // Sign-in link pages do not speak `piHost` on error — uncover so the user sees the error and can retry.
-        if isSameOrigin(url) && AppConfig.isSignInPath(url) {
+        // Sign-in link pages or external SSO proxy login pages do not speak `piHost` — uncover so the user can interact.
+        if (isSameOrigin(url) && AppConfig.isSignInPath(url)) || (!isSameOrigin(url) && url.scheme?.lowercased() == "https") {
             cancelTimeout()
             state = .signingIn
         }
