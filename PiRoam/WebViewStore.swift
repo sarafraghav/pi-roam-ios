@@ -1,0 +1,516 @@
+import Combine
+import Foundation
+import UIKit
+import WebKit
+
+/// Single source of truth for the wrapper's UI state (eliminates overlapping boolean flags).
+enum AppState: Equatable {
+    case unconfigured
+    case loading
+    case ready
+    case signedOut
+    case signingIn
+    case failed(String)
+}
+
+/// `WKWebView` subclass that reliably reports safe-area and viewport width changes
+/// on initial mount, orientation change, and iPad split-view resize.
+@MainActor
+final class PiHostWebView: WKWebView {
+    var onLayoutChanged: ((HostBridge.LayoutValues) -> Void)?
+
+    override func safeAreaInsetsDidChange() {
+        super.safeAreaInsetsDidChange()
+        emitLayout()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        emitLayout()
+    }
+
+    private func emitLayout() {
+        guard window != nil, bounds.width > 0 else { return }
+        onLayoutChanged?(
+            HostBridge.LayoutValues(
+                top: Double(safeAreaInsets.top),
+                right: Double(safeAreaInsets.right),
+                bottom: Double(safeAreaInsets.bottom),
+                left: Double(safeAreaInsets.left),
+                viewportWidth: Double(bounds.width)
+            )
+        )
+    }
+}
+
+/// Owns the single long-lived `WKWebView`, official `piHost` bridge, download handling,
+/// timeout/crash recovery, and encrypted last-screen snapshot.
+@MainActor
+final class WebViewStore: NSObject, ObservableObject {
+    @Published private(set) var state: AppState = .unconfigured
+    @Published private(set) var launchSnapshot: UIImage?
+    @Published var downloadedFileURL: URL?
+
+    let webView: PiHostWebView
+    let bridge: HostBridge
+
+    private let config: AppConfig
+    private let snapshotURL: URL
+    private var snapshotGeneration: Int = 0
+    private var loadTimeoutTask: Task<Void, Never>?
+    private var pendingSignInURL: URL?
+    private var crashTimestamps: [Date] = []
+    private var pendingCrashReload = false
+    private var isForeground = true
+    private var downloadDestinations: [ObjectIdentifier: URL] = [:]
+
+    private static let loadTimeoutSeconds: UInt64 = 15
+    private static let maxCrashReloads = 3
+    private static let crashWindowSeconds: TimeInterval = 60
+
+    init(config: AppConfig) {
+        self.config = config
+        self.bridge = HostBridge()
+
+        let cachesDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        self.snapshotURL = cachesDir.appendingPathComponent("pi-roam-last-frame.jpg")
+
+        let webConfig = WKWebViewConfiguration()
+        webConfig.websiteDataStore = .default()
+        webConfig.allowsInlineMediaPlayback = true
+        webConfig.mediaTypesRequiringUserActionForPlayback = []
+        webConfig.defaultWebpagePreferences.allowsContentJavaScript = true
+
+        let contentController = WKUserContentController()
+        contentController.add(bridge, name: HostBridge.handlerName)
+        webConfig.userContentController = contentController
+
+        let wv = PiHostWebView(frame: .zero, configuration: webConfig)
+        wv.isOpaque = false
+        wv.backgroundColor = .clear
+        wv.scrollView.contentInsetAdjustmentBehavior = .never
+        wv.allowsBackForwardNavigationGestures = true
+        self.webView = wv
+
+        super.init()
+
+        wv.navigationDelegate = self
+        wv.uiDelegate = self
+        wv.onLayoutChanged = { [weak bridge] values in
+            bridge?.updateLayout(values)
+        }
+
+        bridge.attach(to: wv)
+        bridge.allowedServerURL = { [weak config] in config?.serverURL }
+        wireBridgeCallbacks()
+        loadSavedSnapshot()
+
+        if config.serverURL != nil {
+            state = .loading
+        }
+    }
+
+    func startIfConfigured() {
+        guard let target = config.startURL else {
+            state = .unconfigured
+            return
+        }
+        crashTimestamps.removeAll()
+        beginLoading(url: target)
+    }
+
+    func reload() {
+        guard let target = config.startURL else {
+            state = .unconfigured
+            return
+        }
+        crashTimestamps.removeAll()
+        beginLoading(url: target)
+    }
+
+    /// Loads a validated one-time Pi Roam sign-in link.
+    /// Navigates through `about:blank` first so retrying a second link always re-executes the link page script.
+    func openSignInLink(_ rawLink: String) -> Bool {
+        guard let server = config.serverURL,
+              let url = AppConfig.validatedSignInLink(rawLink, server: server) else {
+            return false
+        }
+        cancelTimeout()
+        pendingSignInURL = url
+        state = .loading
+        webView.load(URLRequest(url: URL(string: "about:blank")!))
+        return true
+    }
+
+    /// Signs out / clears all WebKit storage for this single-Pi wrapper and optionally switches servers.
+    func clearOriginDataAndReset(newServer: URL? = nil) {
+        cancelTimeout()
+        clearSnapshot()
+
+        if let newServer {
+            config.serverURL = newServer
+            config.lastRoute = "/"
+        }
+
+        let dataStore = webView.configuration.websiteDataStore
+        let types = WKWebsiteDataStore.allWebsiteDataTypes()
+        dataStore.removeData(ofTypes: types, modifiedSince: .distantPast) {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.config.serverURL != nil {
+                    self.reload()
+                } else {
+                    self.state = .unconfigured
+                }
+            }
+        }
+    }
+
+    func handleSceneActive() {
+        isForeground = true
+        if pendingCrashReload {
+            pendingCrashReload = false
+            reload()
+        } else if case .failed = state {
+            reload()
+        }
+    }
+
+    func handleSceneBackground() {
+        isForeground = false
+        captureSnapshotInBackground()
+    }
+
+    func clearSnapshot() {
+        snapshotGeneration += 1
+        launchSnapshot = nil
+        try? FileManager.default.removeItem(at: snapshotURL)
+    }
+
+    // MARK: - Private helpers
+
+    private func beginLoading(url: URL) {
+        pendingSignInURL = nil
+        state = .loading
+        armLoadTimeout()
+        webView.load(URLRequest(url: url))
+    }
+
+    private func armLoadTimeout() {
+        cancelTimeout()
+        loadTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.loadTimeoutSeconds * 1_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            if self.state == .loading {
+                self.state = .failed("Timed out waiting for Pi Roam to respond.")
+            }
+        }
+    }
+
+    private func cancelTimeout() {
+        loadTimeoutTask?.cancel()
+        loadTimeoutTask = nil
+    }
+
+    private func captureSnapshotInBackground() {
+        guard state == .ready, webView.bounds.width > 0, webView.bounds.height > 0 else { return }
+        let gen = snapshotGeneration
+        let targetURL = snapshotURL
+        let bgTask = UIApplication.shared.beginBackgroundTask(withName: "PiRoamSnapshot")
+
+        webView.takeSnapshot(with: WKSnapshotConfiguration()) { [weak self] image, _ in
+            guard let self, let image, self.snapshotGeneration == gen else {
+                UIApplication.shared.endBackgroundTask(bgTask)
+                return
+            }
+            self.launchSnapshot = image
+            Task.detached(priority: .utility) {
+                if let jpeg = image.jpegData(compressionQuality: 0.75) {
+                    try? jpeg.write(to: targetURL, options: [.atomic, .completeFileProtection])
+                }
+                await MainActor.run {
+                    UIApplication.shared.endBackgroundTask(bgTask)
+                }
+            }
+        }
+    }
+
+    private func loadSavedSnapshot() {
+        guard let data = try? Data(contentsOf: snapshotURL),
+              let image = UIImage(data: data) else {
+            return
+        }
+        launchSnapshot = image
+    }
+
+    private func wireBridgeCallbacks() {
+        bridge.onCoverRequested = { [weak self] in
+            guard let self else { return }
+            if self.state == .ready || self.state == .signingIn {
+                self.state = .loading
+                self.armLoadTimeout()
+            }
+        }
+        bridge.onReady = { [weak self] in
+            guard let self else { return }
+            self.cancelTimeout()
+            self.state = .ready
+        }
+        bridge.onSignedOut = { [weak self] in
+            guard let self else { return }
+            self.cancelTimeout()
+            self.clearSnapshot()
+            self.state = .signedOut
+        }
+        bridge.onForeignVersion = { [weak self] in
+            guard let self else { return }
+            self.cancelTimeout()
+            self.state = .failed("This app version is incompatible with your Pi Roam server. Please update the app.")
+        }
+        bridge.onAppearanceChanged = { [weak self] pref in
+            self?.config.appearance = pref
+        }
+        bridge.onRouteChanged = { [weak self] key in
+            self?.config.lastRoute = key
+        }
+    }
+
+    private func isSameOrigin(_ url: URL) -> Bool {
+        guard let server = config.serverURL else { return false }
+        return AppConfig.isSameOrigin(url, server)
+    }
+
+    @discardableResult
+    private func presentAlert(_ alert: UIAlertController) -> Bool {
+        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
+              let root = scene.keyWindow?.rootViewController else {
+            return false
+        }
+        var top = root
+        while let presented = top.presentedViewController {
+            top = presented
+        }
+        top.present(alert, animated: true)
+        return true
+    }
+}
+
+// MARK: - WKNavigationDelegate
+
+extension WebViewStore: WKNavigationDelegate {
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction
+    ) async -> WKNavigationActionPolicy {
+        guard let url = navigationAction.request.url else { return .cancel }
+
+        // Allow subframe navigations (e.g., sandboxed HTML widget iframes).
+        if let target = navigationAction.targetFrame, !target.isMainFrame {
+            return .allow
+        }
+
+        // Allow `about:blank` used to reset the sign-in link page between retries.
+        if url.absoluteString == "about:blank" {
+            return .allow
+        }
+
+        if navigationAction.shouldPerformDownload {
+            return .download
+        }
+
+        if isSameOrigin(url) {
+            return .allow
+        }
+
+        let scheme = url.scheme?.lowercased()
+        if scheme == "https" || scheme == "http" || scheme == "mailto" || scheme == "tel" {
+            await UIApplication.shared.open(url)
+        }
+        return .cancel
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse
+    ) async -> WKNavigationResponsePolicy {
+        guard navigationResponse.isForMainFrame else { return .allow }
+        if let http = navigationResponse.response as? HTTPURLResponse, http.statusCode >= 400 {
+            cancelTimeout()
+            state = .failed("Server returned HTTP \(http.statusCode).")
+            return .cancel
+        }
+        if !navigationResponse.canShowMIMEType {
+            return .download
+        }
+        return .allow
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard let url = webView.url, url.absoluteString != "about:blank" else { return }
+        if isSameOrigin(url) && !AppConfig.isSignInPath(url) {
+            bridge.handleDocumentCommit()
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard let url = webView.url else { return }
+        if url.absoluteString == "about:blank", let nextSignIn = pendingSignInURL {
+            pendingSignInURL = nil
+            armLoadTimeout()
+            webView.load(URLRequest(url: nextSignIn))
+            return
+        }
+        // Sign-in link pages do not speak `piHost` on error — uncover so the user sees the error and can retry.
+        if isSameOrigin(url) && AppConfig.isSignInPath(url) {
+            cancelTimeout()
+            state = .signingIn
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        handleNavigationError(error)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        handleNavigationError(error)
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        download.delegate = self
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        cancelTimeout()
+        guard isForeground else {
+            pendingCrashReload = true
+            state = .loading
+            return
+        }
+        let now = Date()
+        crashTimestamps = crashTimestamps.filter { now.timeIntervalSince($0) <= Self.crashWindowSeconds }
+        crashTimestamps.append(now)
+        if crashTimestamps.count <= Self.maxCrashReloads {
+            beginLoading(url: config.startURL ?? webView.url ?? URL(string: "about:blank")!)
+        } else {
+            state = .failed("Web content stopped unexpectedly. Tap Retry to reload.")
+        }
+    }
+
+    private func handleNavigationError(_ error: Error) {
+        let nsError = error as NSError
+        // Ignore cancelled navigations and policy-cancelled loads (WebKitErrorFrameLoadInterruptedByPolicyChange = 102).
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return }
+        if nsError.domain == "WebKitErrorDomain" && nsError.code == 102 { return }
+        cancelTimeout()
+        state = .failed(error.localizedDescription)
+    }
+}
+
+// MARK: - WKUIDelegate (popups + JS dialogs for sandboxed widgets)
+
+extension WebViewStore: WKUIDelegate {
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            if isSameOrigin(url) {
+                webView.load(navigationAction.request)
+            } else if url.scheme?.lowercased() == "https" || url.scheme?.lowercased() == "http" {
+                UIApplication.shared.open(url)
+            }
+        }
+        return nil
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo
+    ) async {
+        await withCheckedContinuation { continuation in
+            let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
+                continuation.resume()
+            })
+            if !presentAlert(alert) {
+                continuation.resume()
+            }
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo
+    ) async -> Bool {
+        await withCheckedContinuation { continuation in
+            let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
+                continuation.resume(returning: false)
+            })
+            alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
+                continuation.resume(returning: true)
+            })
+            if !presentAlert(alert) {
+                continuation.resume(returning: false)
+            }
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptTextInputPanelWithPrompt prompt: String,
+        defaultText: String?,
+        initiatedByFrame frame: WKFrameInfo
+    ) async -> String? {
+        await withCheckedContinuation { continuation in
+            let alert = UIAlertController(title: nil, message: prompt, preferredStyle: .alert)
+            alert.addTextField { $0.text = defaultText }
+            alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in
+                continuation.resume(returning: nil)
+            })
+            alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
+                continuation.resume(returning: alert.textFields?.first?.text)
+            })
+            if !presentAlert(alert) {
+                continuation.resume(returning: nil)
+            }
+        }
+    }
+}
+
+// MARK: - WKDownloadDelegate
+
+extension WebViewStore: WKDownloadDelegate {
+    func download(
+        _ download: WKDownload,
+        decideDestinationUsing response: URLResponse,
+        suggestedFilename: String
+    ) async -> URL? {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pi-downloads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let safeName = (suggestedFilename as NSString).lastPathComponent
+        let dest = dir.appendingPathComponent("\(UUID().uuidString)-\(safeName.isEmpty ? "file" : safeName)")
+        downloadDestinations[ObjectIdentifier(download)] = dest
+        return dest
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        if let url = downloadDestinations.removeValue(forKey: ObjectIdentifier(download)) {
+            downloadedFileURL = url
+        }
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        if let url = downloadDestinations.removeValue(forKey: ObjectIdentifier(download)) {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+}
