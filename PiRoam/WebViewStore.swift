@@ -580,8 +580,14 @@ extension WebViewStore {
         Task { @MainActor [weak self] in
             guard let self else { return }
             let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
-            func mark(_ name: String, content: String = "ok") {
-                try? content.write(to: dir.appendingPathComponent(name), atomically: true, encoding: .utf8)
+            func markAndWaitAck(_ name: String) async {
+                let readyURL = dir.appendingPathComponent("\(name).ready")
+                let ackURL = dir.appendingPathComponent("\(name).ack")
+                try? "ok".write(to: readyURL, atomically: true, encoding: .utf8)
+                for _ in 0..<120 {
+                    if FileManager.default.fileExists(atPath: ackURL.path) { return }
+                    try? await Task.sleep(nanoseconds: 250_000_000)
+                }
             }
             func eval(_ js: String) async -> String {
                 do {
@@ -594,72 +600,100 @@ extension WebViewStore {
 
             var report: [String] = []
 
-            // Step 1: Signed-in Home Screen
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            let homeUrl = await eval("location.pathname")
-            report.append("step1_path=\(homeUrl)")
-            mark("e2e-01-home.ready")
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            // Step 1: Clean Portrait Chat Session (wait for transcript to hydrate)
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            let p1 = await eval("location.pathname")
+            report.append("step1_chat=\(p1)")
+            await markAndWaitAck("e2e-01-chat")
 
-            // Step 2: Click Coding -> Launch (or navigate if already in Coding)
-            let clickedCoding = await eval("""
-            (() => {
-              const els = [...document.querySelectorAll('a, button')];
-              const target = els.find(e => /coding|launch/i.test(e.textContent || ''));
-              if (target) { target.click(); return 'clicked:' + (target.textContent || '').trim(); }
-              return 'not-found';
-            })()
-            """)
-            report.append("step2_click=\(clickedCoding)")
-            try? await Task.sleep(nanoseconds: 6_000_000_000)
-            let codingUrl = await eval("location.pathname")
-            report.append("step2_path=\(codingUrl)")
-            mark("e2e-02-coding-chat.ready")
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
-
-            // Step 3: Type in composer textarea (without sending)
+            // Step 2: Type text in Composer (Portrait)
             let typed = await eval("""
             (() => {
               const ta = document.querySelector('textarea');
               if (!ta) return 'no-textarea';
               ta.focus();
               const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
-              setter?.call(ta, 'Hello from iOS 26.2 Simulator!');
+              setter?.call(ta, 'Hello from Pi Roam iOS 26.2!');
               ta.dispatchEvent(new Event('input', { bubbles: true }));
               return 'typed:' + ta.value;
             })()
             """)
-            report.append("step3_composer=\(typed)")
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            mark("e2e-03-composer.ready")
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            report.append("step2_composer=\(typed)")
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            await markAndWaitAck("e2e-02-composer")
 
-            // Step 4: Open mobile sidebar rail
-            let rail = await eval("""
+            // Clear composer before next steps
+            _ = await eval("""
             (() => {
-              const btns = [...document.querySelectorAll('button')];
-              const menu = btns.find(b => /menu|rail|sidebar|navigation|open/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.title || '')));
-              const btn = menu || btns[0];
-              if (btn) { btn.click(); return 'clicked:' + (btn.getAttribute('aria-label') || btn.textContent || 'btn0').trim(); }
-              return 'no-btn';
+              const ta = document.querySelector('textarea');
+              if (!ta) return;
+              const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+              setter?.call(ta, '');
+              ta.dispatchEvent(new Event('input', { bubbles: true }));
+              ta.blur();
             })()
             """)
-            report.append("step4_rail=\(rail)")
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
-            mark("e2e-04-rail.ready")
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            try? await Task.sleep(nanoseconds: 600_000_000)
 
-            // Step 5: Rotate to landscape and verify layout/safe-areas
+            // Step 3: Open Sidebar Rail (hamburger button in top-left title bar)
+            let rail = await eval("""
+            (() => {
+              const btns = [...document.querySelectorAll('header button, [role="banner"] button, button')];
+              // Pick the top-leftmost button (hamburger menu)
+              const visible = btns.filter(b => {
+                const r = b.getBoundingClientRect();
+                return r.width > 0 && r.height > 0 && r.top < 120 && r.left < 80;
+              }).sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+              const btn = visible[0];
+              if (btn) { btn.click(); return 'clicked:' + (btn.getAttribute('aria-label') || btn.textContent || 'top-left').trim(); }
+              return 'no-rail-btn';
+            })()
+            """)
+            report.append("step3_rail=\(rail)")
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            await markAndWaitAck("e2e-03-rail")
+
+            // Close rail via Escape / backdrop click
+            _ = await eval("""
+            (() => {
+              document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+              const backdrop = document.querySelector('[data-backdrop], [class*="backdrop" i]');
+              if (backdrop) backdrop.click();
+            })()
+            """)
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+
+            // Step 4: Open Add-View Bottom Drawer (+ button in session strip)
+            let drawer = await eval("""
+            (() => {
+              const btns = [...document.querySelectorAll('button')];
+              const add = btns.find(b => /add a view/i.test(b.getAttribute('aria-label') || ''));
+              if (add) { add.click(); return 'clicked:add-view'; }
+              return 'no-add-view';
+            })()
+            """)
+            report.append("step4_drawer=\(drawer)")
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            await markAndWaitAck("e2e-04-drawer")
+
+            // Close drawer before landscape shot
+            _ = await eval("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
+            try? await Task.sleep(nanoseconds: 800_000_000)
+
+            // Step 5: Rotate to Landscape (clean Chat view)
             if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
                 scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
             }
-            try? await Task.sleep(nanoseconds: 2_500_000_000)
-            let dims = await eval("JSON.stringify({ w: innerWidth, h: innerHeight, top: getComputedStyle(document.documentElement).getPropertyValue('--titlebar-area-y') })")
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            let dims = await eval("JSON.stringify({ w: innerWidth, h: innerHeight })")
             report.append("step5_landscape=\(dims)")
-            mark("e2e-05-landscape.ready")
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            await markAndWaitAck("e2e-05-landscape")
 
-            mark("e2e-done.txt", content: report.joined(separator: "\n"))
+            try? report.joined(separator: "\n").write(
+                to: dir.appendingPathComponent("e2e-done.txt"),
+                atomically: true,
+                encoding: .utf8
+            )
         }
     }
 }

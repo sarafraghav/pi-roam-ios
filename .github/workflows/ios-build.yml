@@ -120,11 +120,11 @@ jobs:
           sleep 12
           xcrun simctl io "$UDID" screenshot build/screenshots/02-signed-out-native.png
 
-          # 3. If a temporary CI_TEST_INVITE_URL secret is set, redeem it and run the interactive E2E flow!
+          # 3. If a temporary CI_TEST_INVITE_URL secret is set, redeem it and capture 5 distinct synchronized UI screenshots!
           if [ -n "${CI_TEST_INVITE_URL:-}" ]; then
             CONTAINER=$(xcrun simctl get_app_container "$UDID" "$BUNDLE_ID" data)
             CACHES="$CONTAINER/Library/Caches"
-            rm -f "$CACHES"/e2e-*.ready "$CACHES"/e2e-done.txt
+            rm -f "$CACHES"/e2e-*.ready "$CACHES"/e2e-*.ack "$CACHES"/e2e-done.txt
 
             xcrun simctl terminate "$UDID" "$BUNDLE_ID" || true
             xcrun simctl launch "$UDID" "$BUNDLE_ID" \
@@ -134,26 +134,28 @@ jobs:
               -pi.debug.e2eFlow YES
 
             wait_and_snap() {
-              local marker="$1"
+              local name="$1"
               local out="$2"
-              for _ in $(seq 1 45); do
-                if [ -f "$CACHES/$marker" ]; then
+              for _ in $(seq 1 60); do
+                if [ -f "$CACHES/${name}.ready" ]; then
                   sleep 1
                   xcrun simctl io "$UDID" screenshot "build/screenshots/$out"
-                  echo "Captured $out (marker $marker)"
+                  touch "$CACHES/${name}.ack"
+                  echo "Captured $out (acked $name)"
                   return 0
                 fi
-                sleep 1
+                sleep 0.5
               done
-              echo "Timed out waiting for $marker; capturing fallback $out"
+              echo "Timed out waiting for ${name}.ready; capturing fallback $out"
               xcrun simctl io "$UDID" screenshot "build/screenshots/$out"
+              touch "$CACHES/${name}.ack"
             }
 
-            wait_and_snap "e2e-01-home.ready" "03-e2e-home.png"
-            wait_and_snap "e2e-02-coding-chat.ready" "04-e2e-coding-chat.png"
-            wait_and_snap "e2e-03-composer.ready" "05-e2e-composer.png"
-            wait_and_snap "e2e-04-rail.ready" "06-e2e-rail.png"
-            wait_and_snap "e2e-05-landscape.ready" "07-e2e-landscape.png"
+            wait_and_snap "e2e-01-chat" "03-e2e-chat-portrait.png"
+            wait_and_snap "e2e-02-composer" "04-e2e-composer-portrait.png"
+            wait_and_snap "e2e-03-rail" "05-e2e-rail-portrait.png"
+            wait_and_snap "e2e-04-drawer" "06-e2e-drawer-portrait.png"
+            wait_and_snap "e2e-05-landscape" "07-e2e-chat-landscape.png"
 
             sleep 2
             echo "=== E2E Report ==="
