@@ -120,23 +120,44 @@ jobs:
           sleep 12
           xcrun simctl io "$UDID" screenshot build/screenshots/02-signed-out-native.png
 
-          # 3. If a temporary CI_TEST_INVITE_URL secret is set, redeem it in Debug build and capture live Pi Roam Home + Chat!
+          # 3. If a temporary CI_TEST_INVITE_URL secret is set, redeem it and run the interactive E2E flow!
           if [ -n "${CI_TEST_INVITE_URL:-}" ]; then
+            CONTAINER=$(xcrun simctl get_app_container "$UDID" "$BUNDLE_ID" data)
+            CACHES="$CONTAINER/Library/Caches"
+            rm -f "$CACHES"/e2e-*.ready "$CACHES"/e2e-done.txt
+
             xcrun simctl terminate "$UDID" "$BUNDLE_ID" || true
             xcrun simctl launch "$UDID" "$BUNDLE_ID" \
               -pi.wrapper.serverURL "$TEST_URL" \
               -pi.debug.signInURL "$CI_TEST_INVITE_URL" \
-              -pi.debug.autoRedeemInvite YES
-            sleep 16
-            xcrun simctl io "$UDID" screenshot build/screenshots/03-pi-roam-signed-in-session.png
+              -pi.debug.autoRedeemInvite YES \
+              -pi.debug.e2eFlow YES
 
-            # Navigate to Pi Roam Home screen and capture
-            xcrun simctl terminate "$UDID" "$BUNDLE_ID" || true
-            xcrun simctl launch "$UDID" "$BUNDLE_ID" \
-              -pi.wrapper.serverURL "$TEST_URL" \
-              -pi.wrapper.lastRoute "/"
-            sleep 14
-            xcrun simctl io "$UDID" screenshot build/screenshots/04-pi-roam-home.png
+            wait_and_snap() {
+              local marker="$1"
+              local out="$2"
+              for _ in $(seq 1 45); do
+                if [ -f "$CACHES/$marker" ]; then
+                  sleep 1
+                  xcrun simctl io "$UDID" screenshot "build/screenshots/$out"
+                  echo "Captured $out (marker $marker)"
+                  return 0
+                fi
+                sleep 1
+              done
+              echo "Timed out waiting for $marker; capturing fallback $out"
+              xcrun simctl io "$UDID" screenshot "build/screenshots/$out"
+            }
+
+            wait_and_snap "e2e-01-home.ready" "03-e2e-home.png"
+            wait_and_snap "e2e-02-coding-chat.ready" "04-e2e-coding-chat.png"
+            wait_and_snap "e2e-03-composer.ready" "05-e2e-composer.png"
+            wait_and_snap "e2e-04-rail.ready" "06-e2e-rail.png"
+            wait_and_snap "e2e-05-landscape.ready" "07-e2e-landscape.png"
+
+            sleep 2
+            echo "=== E2E Report ==="
+            cat "$CACHES/e2e-done.txt" || echo "(no e2e-done.txt)"
           fi
 
           echo "=== App logs ==="

@@ -65,6 +65,9 @@ final class WebViewStore: NSObject, ObservableObject {
     private var isForeground = true
     private var lastResponseWasProxyAuth = false
     private var downloadDestinations: [ObjectIdentifier: URL] = [:]
+    #if DEBUG
+    private var e2eFlowStarted = false
+    #endif
 
     private static let logger = Logger(subsystem: "com.exedev.PiRoam", category: "WebViewStore")
     private static let loadTimeoutSeconds: UInt64 = 15
@@ -268,6 +271,9 @@ final class WebViewStore: NSObject, ObservableObject {
             guard let self else { return }
             self.cancelTimeout()
             self.state = .ready
+            #if DEBUG
+            self.maybeStartE2EFlow()
+            #endif
         }
         bridge.onSignedOut = { [weak self] in
             guard let self else { return }
@@ -563,3 +569,98 @@ extension WebViewStore: WKDownloadDelegate {
         }
     }
 }
+
+#if DEBUG
+extension WebViewStore {
+    /// Debug-only automated E2E driver triggered only when `-pi.debug.e2eFlow YES` is passed in CI Simulator runs.
+    private func maybeStartE2EFlow() {
+        guard !e2eFlowStarted, UserDefaults.standard.bool(forKey: "pi.debug.e2eFlow") else { return }
+        e2eFlowStarted = true
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+            func mark(_ name: String, content: String = "ok") {
+                try? content.write(to: dir.appendingPathComponent(name), atomically: true, encoding: .utf8)
+            }
+            func eval(_ js: String) async -> String {
+                do {
+                    let res = try await self.webView.evaluateJavaScript(js)
+                    return String(describing: res ?? "nil")
+                } catch {
+                    return "ERR: \(error.localizedDescription)"
+                }
+            }
+
+            var report: [String] = []
+
+            // Step 1: Signed-in Home Screen
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            let homeUrl = await eval("location.pathname")
+            report.append("step1_path=\(homeUrl)")
+            mark("e2e-01-home.ready")
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+
+            // Step 2: Click Coding -> Launch (or navigate if already in Coding)
+            let clickedCoding = await eval("""
+            (() => {
+              const els = [...document.querySelectorAll('a, button')];
+              const target = els.find(e => /coding|launch/i.test(e.textContent || ''));
+              if (target) { target.click(); return 'clicked:' + (target.textContent || '').trim(); }
+              return 'not-found';
+            })()
+            """)
+            report.append("step2_click=\(clickedCoding)")
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            let codingUrl = await eval("location.pathname")
+            report.append("step2_path=\(codingUrl)")
+            mark("e2e-02-coding-chat.ready")
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+
+            // Step 3: Type in composer textarea (without sending)
+            let typed = await eval("""
+            (() => {
+              const ta = document.querySelector('textarea');
+              if (!ta) return 'no-textarea';
+              ta.focus();
+              const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+              setter?.call(ta, 'Hello from iOS 26.2 Simulator!');
+              ta.dispatchEvent(new Event('input', { bubbles: true }));
+              return 'typed:' + ta.value;
+            })()
+            """)
+            report.append("step3_composer=\(typed)")
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            mark("e2e-03-composer.ready")
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+
+            // Step 4: Open mobile sidebar rail
+            let rail = await eval("""
+            (() => {
+              const btns = [...document.querySelectorAll('button')];
+              const menu = btns.find(b => /menu|rail|sidebar|navigation|open/i.test((b.getAttribute('aria-label') || '') + ' ' + (b.title || '')));
+              const btn = menu || btns[0];
+              if (btn) { btn.click(); return 'clicked:' + (btn.getAttribute('aria-label') || btn.textContent || 'btn0').trim(); }
+              return 'no-btn';
+            })()
+            """)
+            report.append("step4_rail=\(rail)")
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            mark("e2e-04-rail.ready")
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+
+            // Step 5: Rotate to landscape and verify layout/safe-areas
+            if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
+                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
+            }
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            let dims = await eval("JSON.stringify({ w: innerWidth, h: innerHeight, top: getComputedStyle(document.documentElement).getPropertyValue('--titlebar-area-y') })")
+            report.append("step5_landscape=\(dims)")
+            mark("e2e-05-landscape.ready")
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+
+            mark("e2e-done.txt", content: report.joined(separator: "\n"))
+        }
+    }
+}
+#endif
