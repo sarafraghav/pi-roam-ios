@@ -95,7 +95,8 @@ final class WebViewStore: NSObject, ObservableObject {
         wv.isOpaque = false
         wv.backgroundColor = .clear
         wv.scrollView.contentInsetAdjustmentBehavior = .never
-        wv.allowsBackForwardNavigationGestures = true
+        // Disable Safari's edge swipe-back so swiping from the left edge opens Pi Roam's chat rail drawer.
+        wv.allowsBackForwardNavigationGestures = false
         self.webView = wv
 
         super.init()
